@@ -482,7 +482,7 @@ npm run verify
 npm audit --omit=dev --audit-level=high
 ```
 
-See [`STANDARDS.md`](./STANDARDS.md) (synced from `agent_brain/knowledge/shared-package-standards.md`).
+See `agent_brain/knowledge/shared-package-standards.md` for the shared package standards.
 
 ## Project policies
 
