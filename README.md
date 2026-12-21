@@ -50,7 +50,7 @@ A valid session is not a permission. Authenticate with one, decide with the othe
 ## Install
 
 ```
-npm install github:andrewpopov/auth-kit#v0.7.0
+npm install github:andrewpopov/auth-kit#v0.7.1
 ```
 
 > **Upgrading from 0.2.0?** This is a **breaking release** for anyone who
@@ -437,32 +437,73 @@ race that can't lose isn't testing anything.
 
 ## API
 
-| Export | Purpose |
-|---|---|
-| `createPasswordHasher({ bcrypt, rounds?, preHash? })` | `→ { hash, verify, dummyHash, rounds }`. |
-| `prehashPassword(pw)` | SHA-256 hex digest (the pre-hash primitive). |
-| `generateOpaqueToken()` / `hashOpaqueToken(t)` | Random 256-bit token / its SHA-256 hash. |
-| `verifyOpaqueToken(raw, storedHash)` | Constant-time verification. |
-| `generateResetToken` / `hashResetToken` | Aliases of the opaque-token pair. |
-| `SingleUseTokenStore` | The storage port to implement (`issue`, `consume`, `invalidateAllFor`). `consume` MUST be atomic. |
-| `issueSingleUseToken(store, { purpose, subjectId, ttlMs, now? })` | Mints a token, persists only its hash. `→ { rawToken, id, expiresAt }`. |
-| `redeemSingleUseToken(store, rawToken, { purpose, now? })` | Atomic, single-use, purpose-scoped redeem. `→ { outcome: 'redeemed'\|'already-consumed'\|'expired'\|'invalid', ... }`. |
-| `createMemorySingleUseTokenStore()` | In-memory `SingleUseTokenStore` — test double, not for production. |
-| `runSingleUseTokenStoreConformanceTests(makeStore, { describe, it, expect }, opts?)` | From `@andrewpopov/auth-kit/conformance`. Adapter conformance suite — run against a REAL store before trusting it. |
-| `DEFAULT_BCRYPT_ROUNDS` | `12`. |
-| `RefreshTokenStore` | The storage port to implement (`createSession`, `findByHash`, `rotate`, `revokeFamily`, `revokeAllForUser`, `getEpoch`, `bumpEpoch`). |
-| `createRefreshToken(store, userId, ttlMs, opts?)` | Issue a token, starting a new family. |
-| `rotateRefreshToken(store, rawToken, ttlMs, opts?)` | Single-use atomic rotation + reuse detection. `→ { outcome: 'rotated'\|'reuse'\|'invalid', ... }`. |
-| `revokeRefreshToken(store, rawToken)` | Logout: revoke the token's whole family. |
-| `isEpochValid(tokenEpochMs, currentEpoch)` | Check an access token's `epoch` claim against the user's current epoch. |
-| `DEFAULT_ROTATION_GRACE_MS` | `30_000` — the default for `rotateRefreshToken`'s `graceMs` as of 0.5.0 (PKG-25). Pass `graceMs: 0` for the old strict behavior. |
-| `createMemoryRefreshTokenStore()` | In-memory `RefreshTokenStore` — test double, not for production. |
-| `runRefreshTokenStoreConformanceTests(makeStore, { describe, it, expect }, opts?)` | From `@andrewpopov/auth-kit/conformance`. Adapter conformance suite — run against a REAL store before trusting it. Test-runner primitives are injected, not imported. |
-| `createOAuthState` / `verifyOAuthState` / `requireSameBrowserOAuthState` | Signed short-lived OAuth intent and same-browser callback binding. |
-| `createPkcePair` / `createGoogleAuthorizationUrl` | PKCE S256 and Google authorization URL construction. |
-| `exchangeGoogleAuthorizationCode` | Code exchange plus injected cryptographic ID-token verifier, producing `ExternalIdentity`. |
-| `resolveExternalIdentity` / `linkExternalIdentity` | Provider-neutral login resolution and authenticated explicit linking. |
-| `runExternalIdentityStoreConformanceTests` | Real-adapter identity binding, placeholder, and concurrency conformance suite. |
+Two entry points: `@andrewpopov/auth-kit` (`src/index.ts`) and `@andrewpopov/auth-kit/conformance` (`src/conformance.ts`). Zero runtime dependencies. Storage is always an injected port; `rotate`, `consume` and the identity bind/claim methods must be atomic.
+
+### Password hashing
+
+- `createPasswordHasher({ bcrypt, rounds?, preHash? }: PasswordHasherOptions): PasswordHasher`: `rounds` defaults to `DEFAULT_BCRYPT_ROUNDS` (`12`), `preHash` to `false`. Returns `{ rounds, hash(password), verify(password, hash), dummyHash() }`; `dummyHash()` is a cached hash of a random internal plaintext, for uniform login timing. Throws `AuthPolicyError('bcrypt-rounds', 'bcrypt rounds must be an integer between 4 and 31')` outside `4..31`.
+- `prehashPassword(password: string): string`: SHA-256 hex digest. Apply on both hash and verify, or not at all.
+- `DEFAULT_BCRYPT_ROUNDS`: `12`.
+
+### Opaque tokens
+
+- `generateOpaqueToken(): string`: random 256-bit token.
+- `hashOpaqueToken(token: string): string`: SHA-256 hex.
+- `verifyOpaqueToken(rawToken: string, storedHash: string): boolean`: constant-time compare.
+- `generateResetToken`, `hashResetToken`: aliases of the pair above.
+
+### Single-use tokens
+
+- `issueSingleUseToken(store, { purpose, subjectId, ttlMs, now? }): Promise<IssueSingleUseTokenResult>`: persists only the hash; returns `{ rawToken, id, expiresAt }`. Throws `AuthPolicyError('ttl', ...)` unless `ttlMs` is a positive safe integer.
+- `redeemSingleUseToken(store, rawToken, { purpose, now? }): Promise<RedeemSingleUseTokenResult>`: `{ outcome: 'redeemed', record } | 'already-consumed' | 'expired' | 'invalid'`; a purpose mismatch is `invalid`.
+- `createMemorySingleUseTokenStore(): SingleUseTokenStore`: test double, not for production.
+- `SingleUseTokenStore` (type): port with `issue(record)`, `consume(tokenHash, { purpose, now })`, `invalidateAllFor(subjectId, purpose)`.
+
+### Refresh-token rotation
+
+- `createRefreshToken(store, userId, ttlMs, { familyId?, now? }?): Promise<CreateRefreshTokenResult>`: starts a family; returns `{ rawToken, familyId, expiresAt }`.
+- `rotateRefreshToken(store, rawToken, ttlMs, { graceMs?, now? }?): Promise<RotateRefreshTokenResult>`: `graceMs` defaults to `DEFAULT_ROTATION_GRACE_MS`. Returns `{ outcome: 'rotated', userId, familyId, rawToken, expiresAt } | { outcome: 'reuse', userId, familyId } | { outcome: 'invalid' }`. Throws `AuthPolicyError('ttl' | 'grace', ...)` on a non-positive `ttlMs` or a negative or non-integer `graceMs`.
+- `revokeRefreshToken(store, rawToken): Promise<void>`: revokes the token's whole family; no-op when the token is gone.
+- `isEpochValid(tokenEpochMs: number, currentEpoch: Date | null): boolean`: false when `currentEpoch` is `null`.
+- `createMemoryRefreshTokenStore(): RefreshTokenStore`: test double; `getEpoch` returns `new Date(0)` for an untracked user.
+- `DEFAULT_ROTATION_GRACE_MS`: `30000`. `graceMs: 0` restores strict reuse detection.
+- `RefreshTokenStore` (type): port with `createSession`, `findByHash`, `rotate(oldTokenHash, next, { graceMs, now })`, `revokeFamily`, `revokeAllForUser`, `getEpoch`, `bumpEpoch`.
+
+### OAuth state, PKCE and Google
+
+- `createOAuthState({ secret, intent, now?, ttlMs? }: CreateOAuthStateOptions): string`: signed state; `ttlMs` defaults to `600000`; throws `AuthPolicyError('ttl', ...)` when invalid.
+- `verifyOAuthState(state, secret, now = new Date()): OAuthStatePayload | null`: `null` for any bad signature, shape or expiry.
+- `requireSameBrowserOAuthState(callbackState, cookieState, secret, now?): OAuthStatePayload | null`: `null` unless both are present, equal and valid.
+- `createPkcePair(): PkcePair`: `{ verifier, challenge, method: 'S256' }`.
+- `createGoogleAuthorizationUrl(options: GoogleAuthorizationUrlOptions): string`: scopes default to `openid email profile`, `prompt` to `select_account`; adds PKCE parameters when `pkce` is given.
+- `googleEmailAuthority(rawEmail: string | null, emailVerified: boolean, hd: unknown): EmailAuthority`: `none` without a verified email; `hosted` for `@gmail.com`, `@googlemail.com` or a non-empty `hd`; else `asserted`.
+- `externalIdentityFromVerifiedGoogleClaims(claims: GoogleIdTokenClaims, clientId: string): ExternalIdentity | null`: `null` unless `iss` is a Google issuer, `aud` equals `clientId` and `sub` is non-empty.
+- `exchangeGoogleAuthorizationCode(options: GoogleCodeExchangeOptions): Promise<ExternalIdentity | null>`: POSTs to `https://oauth2.googleapis.com/token`, then calls `options.verifier.verify`; `null` on a non-OK response or a missing `id_token`. `fetchImpl` defaults to global `fetch`.
+
+### External identity binding
+
+- `resolveExternalIdentity(store, policy, identity, auditSink?): Promise<IdentityResolution>`: unauthenticated callback. Looks up by issuer and subject first; never auto-links a verified local account by email. Outcomes: `returning`, `claimed-placeholder`, `provisioned`, `account-exists`, `disabled`, `identity-in-use`, `provisioning-refused`, `unverified-email`.
+- `linkExternalIdentity(store, policy, currentAccountId, identity, auditSink?): Promise<ExplicitLinkResolution>`: outcomes `linked`, `already-linked`, `email-mismatch`, `disabled`, `identity-in-use`, `account-already-linked`, `not-eligible`, `not-found`, `unverified-email`.
+
+### Policy errors
+
+- `AuthPolicyError extends Error`: `new AuthPolicyError(code: 'bcrypt-rounds' | 'ttl' | 'grace', message)`; `name` is `'AuthPolicyError'`.
+
+### Conformance suites (`@andrewpopov/auth-kit/conformance`)
+
+Run against a REAL store; the in-memory stores pass trivially. Test-runner primitives are injected as `harness: ConformanceTestHarness` (`{ describe, it, expect }`).
+
+- `runRefreshTokenStoreConformanceTests(makeStore, harness, { concurrency? }?): void`: `concurrency` defaults to `20`.
+- `runSingleUseTokenStoreConformanceTests(makeStore, harness, { concurrency?, raceRepeats? }?): void`: `raceRepeats` defaults to `5`.
+- `runExternalIdentityStoreConformanceTests(makeStore, prepare, harness, { concurrency?, raceRepeats? }?): void`: `prepare(store)` returns an `IdentityStoreConformancePreparation`.
+- `ConformanceTestHarness`, `ExpectLike`, `IdentityStoreConformancePreparation` (`createAccount(account)`): types for the above.
+
+### Types
+
+- Passwords: `BcryptLike` (`hash`, `compare`, `hashSync`), `PasswordHasherOptions`, `PasswordHasher`.
+- Tokens: `SingleUseTokenRecord`, `ConsumeTokenStoreResult`, `IssueSingleUseTokenResult`, `RedeemSingleUseTokenResult`, `RefreshSessionRecord`, `NewSessionFields`, `RotateStoreResult`, `CreateRefreshTokenResult`, `RotateRefreshTokenResult`.
+- OAuth: `OAuthIntent` (`{ purpose: 'login' } | { purpose: 'link', accountId }`), `OAuthStatePayload`, `CreateOAuthStateOptions`, `PkcePair`, `GoogleAuthorizationUrlOptions`, `GoogleIdTokenClaims`, `GoogleIdTokenVerifier` (`verify(idToken, audience)`), `GoogleCodeExchangeOptions`.
+- Identity: `EmailAuthority` (`none | asserted | hosted`), `ExternalIdentity`, `AccountIdentityRecord`, `BindResult`, `ClaimResult`, `ExternalIdentityStore`, `AccountIdentityPolicy` (`mayProvision`, `mayClaimPlaceholder`, optional `requireMatchingEmailForLink`, `mayClaimCredentialedPlaceholder`), `IdentityAuditEvent`, `IdentityAuditSink`, `IdentityResolution`, `ExplicitLinkResolution`.
 
 ## Standards
 
